@@ -13,18 +13,18 @@ uv venv .venv --python 3.10
 source .venv/bin/activate
 
 uv pip install "setuptools<70" pip wheel "numpy<1.24"
-uv pip install torch torchvision torchaudio librosa==0.9.2 soundfile scipy scikit-learn tqdm pyyaml wandb
-uv pip install transformers==4.46.3 huggingface_hub accelerateeinops timm
+uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 librosa==0.9.2 soundfile scipy scikit-learn tqdm pyyaml wandb
+uv pip install transformers==4.46.3 huggingface_hub accelerate einops timm omegaconf matplotlib diffusers
 uv pip install smplx==0.1.28 trimesh pyrender pyopengl imageio moviepy==1.0.3 opencv-python wget
 uv pip install --no-build-isolation chumpy
 
 # Clone the official evaluation & SMPL-X asset repository if not present
 if [ ! -d "./emage_evaltools" ]; then
-    git clone https://huggingface.co/haiyangliu0/emage_evaltools
+    hf download haiyangliu0/emage_evaltools --local-dir ./emage_evaltools
 fi
 ```
 
-*Note for headless Linux rendering*: export `PYOPENGL_PLATFORM=egl` (or `osmesa`) before running `--visualization` or `fast_render`. On macOS, standard pyglet/OpenGL works without `PYOPENGL_PLATFORM`.
+*Note for headless Linux rendering*: export `PYOPENGL_PLATFORM=egl` (or `osmesa`) before running `--visualization` or `fast_render`. Rendering needs ffmpeg and an NVIDIA GPU; without a GPU, drop `--visualization` to get only the `.npz`.
 
 ---
 
@@ -32,7 +32,7 @@ fi
 
 ### Input Audio
 * Format: `.wav` mono audio, resampled automatically to `16,000 Hz`.
-* Default example directory: `./examples/audio/` (contains `2_scott_0_1_1.wav` and `2_scott_0_2_2.wav`).
+* Default example directory: `./examples/audio/` (contains `2_scott_0_103_103_28s.wav`).
 
 ### Output Motion (`<name>_output.npz`)
 Saved by `emage_utils.motion_io.beat_format_save`. Keys and shapes for a sequence of `T` frames at `30 FPS` (`T ≈ int(audio_seconds * 30)`):
@@ -55,7 +55,7 @@ Saved by `emage_utils.motion_io.beat_format_save`. Keys and shapes for a sequenc
 
 ```bash
 # 1. EMAGE (Full-body + Hands + Face, CVPR 2024)
-python test_emage_audio.py --audio_folder ./examples/audio --save_folder ./examples/motion --visualization
+python test_emage_audio.py --audio_folder ./examples/audio --save_folder ./examples/motion --visualization --nopytorch3d
 
 # 2. CaMN (Upper-body + Hands, ECCV 2022)
 python test_camn_audio.py --audio_folder ./examples/audio --save_folder ./examples/motion --visualization --nopytorch3d
@@ -64,38 +64,27 @@ python test_camn_audio.py --audio_folder ./examples/audio --save_folder ./exampl
 python test_disco_audio.py --audio_folder ./examples/audio --save_folder ./examples/motion --visualization --nopytorch3d
 ```
 
-**Expected Smoke-Test Verification (`test_emage_audio.py` on `./examples/audio`)**:
-* Output files created in `./examples/motion/`: `2_scott_0_1_1_output.npz`, `2_scott_0_1_1_output.mp4`, `2_scott_0_2_2_output.npz`, `2_scott_0_2_2_output.mp4`.
-* Console metrics on the 2 example sequences: `fgd ≈ 0.619`, `bc ≈ 0.790`, `l1 ≈ 12.64`.
+**Expected output**: `2_scott_0_103_103_28s_output.npz` in `./examples/motion/`, plus an `.mp4` with `--visualization`. The three commands write the same file name, so use another `--save_folder` to keep each result.
 
 ### Task B: Minimal Python API Inference (Custom Single `.wav`)
 
 ```python
+import os
 import torch
-import librosa
-from models.emage_audio import EmageAudioModel, EmageVQVAEConv, EmageVAEConv
-from emage_utils.motion_io import beat_format_save
+from models.emage_audio import EmageAudioModel, EmageVQVAEConv, EmageVAEConv, EmageVQModel
+from test_emage_audio import inference
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+repo = "haiyangliu0/emage_audio"
+vq = {k: EmageVQVAEConv.from_pretrained(repo, subfolder=f"emage_vq/{k}") for k in ("face", "upper", "lower", "hands")}
+motion_vq = EmageVQModel(
+    face_model=vq["face"], upper_model=vq["upper"], lower_model=vq["lower"], hands_model=vq["hands"],
+    global_model=EmageVAEConv.from_pretrained(repo, subfolder="emage_vq/global")).to(device).eval()
+model = EmageAudioModel.from_pretrained(repo).to(device).eval()
 
-face_vq = EmageVQVAEConv.from_pretrained("haiyangliu0/emage_audio", subfolder="emage_vq/face").to(device).eval()
-upper_vq = EmageVQVAEConv.from_pretrained("haiyangliu0/emage_audio", subfolder="emage_vq/upper").to(device).eval()
-lower_vq = EmageVQVAEConv.from_pretrained("haiyangliu0/emage_audio", subfolder="emage_vq/lower").to(device).eval()
-hands_vq = EmageVQVAEConv.from_pretrained("haiyangliu0/emage_audio", subfolder="emage_vq/hands").to(device).eval()
-global_ae = EmageVAEConv.from_pretrained("haiyangliu0/emage_audio", subfolder="emage_vq/global").to(device).eval()
-model = EmageAudioModel.from_pretrained("haiyangliu0/emage_audio").to(device).eval()
-
-audio_np, _ = librosa.load("./examples/audio/2_scott_0_1_1.wav", sr=16000)
-audio = torch.from_numpy(audio_np).float().to(device).unsqueeze(0)
-speaker_id = torch.zeros((1, 1), dtype=torch.long, device=device)
-
-with torch.no_grad():
-    out = model.inference(audio, speaker_id, face_vq, upper_vq, lower_vq, hands_vq, global_ae)
-    poses = out["rec_pose"].squeeze(0).cpu().numpy()
-    exps = out["rec_exp"].squeeze(0).cpu().numpy()
-    trans = out["rec_trans"].squeeze(0).cpu().numpy()
-
-beat_format_save("./examples/motion/custom_out.npz", poses, upsample=30, expressions=exps, trans=trans)
+os.makedirs("./examples/motion", exist_ok=True)
+# Writes ./examples/motion/2_scott_0_103_103_28s_output.npz
+inference(model, motion_vq, "./examples/audio/2_scott_0_103_103_28s.wav", device, "./examples/motion", model.cfg.audio_sr, model.cfg.pose_fps)
 ```
 
 ### Task C: Standalone Video Rendering from `.npz` + `.wav`
@@ -104,10 +93,10 @@ beat_format_save("./examples/motion/custom_out.npz", poses, upsample=30, express
 from emage_utils import fast_render
 
 fast_render.render_one_sequence_no_gt(
-    res_npz_path="./examples/motion/custom_out.npz",
-    audio_path="./examples/audio/2_scott_0_1_1.wav",
-    save_dir="./examples/motion/",
-    remove_global=False,
+    res_npz_path="./examples/motion/2_scott_0_103_103_28s_output.npz",
+    output_dir="./examples/motion/",
+    audio_path="./examples/audio/2_scott_0_103_103_28s.wav",
+    model_folder="./emage_evaltools/smplx_models/",
 )
 ```
 
